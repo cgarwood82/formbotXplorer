@@ -25,18 +25,23 @@ MACRO = "_XPLORER_TIP_FORM"
 check = Checker()
 
 
+NOT_SYNCED = {"dual_carriage gantry1": "PRIMARY", "dual_carriage t1": "INACTIVE",
+              "dual_carriage t2": "INACTIVE", "dual_carriage t3": "INACTIVE"}
+
+
 def base_printer(ext="extruder1", temp=250.0, target=250.0, fan=0.4,
-                 state="standby", pmode=0, fan_assist=False):
+                 state="standby", pmode=0, fan_assist=False, carriages=None):
     n = "0" if ext == "extruder" else ext[-1]
     return Dotted({
         "toolhead": Dotted(extruder=ext),
+        "dual_carriage": Dotted(carriages=dict(NOT_SYNCED, **(carriages or {}))),
         ext: Dotted(temperature=temp, target=target),
         "fan_generic Tool_%s_partfan" % n: Dotted(speed=fan),
         "print_stats": Dotted(state=state),
         "save_variables": Dotted(variables=Dotted(pmode=pmode)),
         "AFC_extruder " + ext: Dotted(tool_unload_speed=25.0, tool_stn_unload=100.0),
-        "gcode_macro " + MACRO: Dotted(tip_temp=200, fan_assist=fan_assist,
-                                       active=0, heater="", prev_target=0),
+        "gcode_macro " + MACRO: Dotted(tip_temp=200, fan_assist=fan_assist, active=0,
+                                       heater="", prev_target=0, fan="", prev_fan=0),
     })
 
 
@@ -142,15 +147,26 @@ check("head 0: uses Tool_0_partfan and heater `extruder`",
       in_order(seq, [r"^SET_FAN_SPEED FAN=Tool_0_partfan SPEED=0" + NUM,
                      r"^SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200" + NUM]), seq)
 
-# test_refuse_synced_print
-check.raises("printing in a synced mode (pmode 3): refuses",
-             lambda: run(state="printing", pmode=3))
-check.raises("paused in a synced mode (pmode 3, e.g. a runout swap): refuses",
-             lambda: run(state="paused", pmode=3))
+# test_refuse_synced (review finding 1): refuse on the real sync state, not on pmode
+for label, carriages in [("COPY_MODE01 (t1 in COPY)", {"dual_carriage t1": "COPY"}),
+                         ("MIRROR_MODE0123 (gantry1 in MIRROR)", {"dual_carriage gantry1": "MIRROR"})]:
+    check.raises("extruders synced, %s: refuses" % label,
+                 lambda c=carriages: run(state="printing", pmode=3, carriages=c))
+check.raises("extruders synced while idle: still refuses",
+             lambda: run(state="standby", carriages={"dual_carriage t1": "COPY"}))
 try:
-    seq = run(state="printing", pmode=0)
-    check("printing in normal mode (pmode 0): renders", idx(seq, r"^TEST_AFC_TIP_FORMING$") is not None, seq)
+    seq = run(state="printing", pmode=1)
+    check("copy print not yet synced (PRINT_START's first lane swap): renders",
+          idx(seq, r"^TEST_AFC_TIP_FORMING$") is not None, seq)
 except RaisedError as e:
-    check("printing in normal mode (pmode 0): renders", False, e)
+    check("copy print not yet synced (PRINT_START's first lane swap): renders", False, e)
+
+# test_saves_fan_for_resume (review finding 2)
+seq = run()
+first_fan = idx(seq, r"^SET_FAN_SPEED")
+saved_fan = idx(seq, r"""^SET_GCODE_VARIABLE MACRO=_XPLORER_TIP_FORM VARIABLE=fan VALUE='"Tool_1_partfan"'$""")
+saved_prev_fan = idx(seq, r"^SET_GCODE_VARIABLE MACRO=_XPLORER_TIP_FORM VARIABLE=prev_fan VALUE=0\.4\b")
+check("fan name and prior speed saved before the fan is touched",
+      None not in (first_fan, saved_fan, saved_prev_fan) and max(saved_fan, saved_prev_fan) < first_fan, seq)
 
 sys.exit(check.report())

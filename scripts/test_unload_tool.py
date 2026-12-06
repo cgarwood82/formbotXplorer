@@ -137,5 +137,18 @@ refuses("entry sensor empty: refuses", lambda: run({"TOOL": 1}, sensor=False))
 # test_refuse_bad_tool (Review Focus 3)
 refuses("TOOL=5: refuses", lambda: run({"TOOL": 5}))
 refuses("no TOOL: refuses", lambda: run({}))
+# review finding 3: |int turned these into 0, i.e. T0
+for bad in ("T1", "abc", ""):
+    refuses("TOOL=%r: refuses instead of meaning T0" % bad,
+            lambda b=bad: run({"TOOL": b}, bypass=True))
+
+
+def without_afc_extruder2():
+    p = base_printer()
+    del p["AFC_extruder extruder2"]
+    return lines(render(CFG, "UNLOAD_TOOL", {"TOOL": 2}, p))
+
+
+refuses("TOOL=2 with no [AFC_extruder extruder2]: refuses", without_afc_extruder2)
 
 sys.exit(check.report())

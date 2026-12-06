@@ -84,9 +84,27 @@ rp = Dotted(
     toolhead=Dotted(extruder="extruder"),
 )
 rp.update(heads({"extruder": 250.0, "extruder1": 0.0, "extruder2": 0.0, "extruder3": 0.0}))
-seq = lines(render(OVERRIDES, "RESUME", {}, rp,
-                   variables=dict(zhop=10, etemp=250.0, e1temp=0, e2temp=0, e3temp=0)))
+RESUME_VARS = dict(zhop=10, etemp=250.0, e1temp=0, e2temp=0, e3temp=0)
+
+
+def resume(active, fan="Tool_0_partfan", prev_fan=0.6):
+    rp["gcode_macro _XPLORER_TIP_FORM"] = Dotted(active=active, heater="extruder",
+                                                 prev_target=250.0, fan=fan, prev_fan=prev_fan)
+    return lines(render(OVERRIDES, "RESUME", {}, rp, variables=RESUME_VARS))
+
+
+seq = resume(active=0)
 check("RESUME clears the tip-form flag", any(re.match(CLEAR, l) for l in seq), seq)
+check("RESUME after a normal pause leaves the part fans alone",
+      not any(l.startswith("SET_FAN_SPEED") for l in seq), seq)
+
+# review finding 2: an aborted tip form left that head's part fan at 0
+seq = resume(active=1)
+fan_at = next((i for i, l in enumerate(seq)
+               if re.match(r"^SET_FAN_SPEED FAN=Tool_0_partfan SPEED=0\.6\b", l)), None)
+clear_at = next((i for i, l in enumerate(seq) if re.match(CLEAR, l)), None)
+check("RESUME after a pause inside the tip form puts that part fan back to 0.6",
+      fan_at is not None and clear_at is not None and fan_at < clear_at, seq)
 
 # PRINT_START clears the flag before anything else happens (Review Focus 2)
 pp = Dotted(
