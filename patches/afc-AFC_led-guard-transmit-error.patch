@@ -1,8 +1,8 @@
 diff --git a/extras/AFC_led.py b/extras/AFC_led.py
-index b843696..2bbff1d 100644
+index 16cdacc..f98f645 100644
 --- a/extras/AFC_led.py
 +++ b/extras/AFC_led.py
-@@ -116,7 +116,13 @@ class AFCled:
+@@ -119,7 +119,13 @@ class AFCled:
          def reactor_bgfunc(eventtime):
              with self.mutex:
                  self.update_color_data(led_state)

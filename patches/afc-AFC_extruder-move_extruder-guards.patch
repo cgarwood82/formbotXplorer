@@ -1,8 +1,8 @@
 diff --git a/extras/AFC_extruder.py b/extras/AFC_extruder.py
-index 40e3fac..3e2f40c 100644
+index f1d2c86..7b9f43c 100644
 --- a/extras/AFC_extruder.py
 +++ b/extras/AFC_extruder.py
-@@ -802,51 +802,116 @@ class AFCExtruder:
+@@ -875,51 +875,116 @@ class AFCExtruder:
          if distance == 0:
              return
  
