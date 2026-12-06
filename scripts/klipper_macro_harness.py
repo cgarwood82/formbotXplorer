@@ -38,21 +38,27 @@ def klipper_config(path):
     return cp
 
 
-def render(path, macro, params, printer):
-    """Render one [gcode_macro <macro>] from `path` and return the emitted gcode."""
+def render(path, macro, params, printer, variables=None):
+    """Render one [gcode_macro <macro>] from `path` and return the emitted gcode.
+
+    `variables` are the macro's own variable_* values. Klipper passes them to
+    the template as bare names (gcode_macro.py: kwparams = dict(self.variables)),
+    so a macro that reads `{etemp}` needs them here.
+    """
     src = klipper_config(path).get("gcode_macro " + macro, "gcode")
 
     def raise_error(msg):
         raise RaisedError(str(msg))
 
-    ctx = {
+    ctx = dict(variables or {})
+    ctx.update({
         # Klipper passes every macro parameter through as a string.
         "params": {k: str(v) for k, v in params.items()},
         "printer": printer,
         "action_raise_error": raise_error,
         "action_respond_info": lambda m: "",
         "action_emergency_stop": lambda *a: "",
-    }
+    })
     return jinja2.Environment('{%', '%}', '{', '}').from_string(src).render(**ctx)
 
 
