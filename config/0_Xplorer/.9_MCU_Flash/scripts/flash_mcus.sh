@@ -4,6 +4,9 @@
 # - Targeted: flash only specific MCUs via --targets mcu1,mcu2 or positional names
 # - Dry run: --dry-run prints what would be flashed, sources, and reasons for any skips
 # - Skips: beacon/cartographer devices are detected and skipped automatically
+# - Flash method per board folder: MCU_config/<board>/flash_method holds "katapult"
+#   (request the bootloader, then Katapult's flashtool.py) or "make" (Klipper's
+#   `make flash`, used for the M8P's ROM DFU). Missing file means "make".
 # - Sudo: user must be in the 'sudo' group and passwordless sudo is required for make; script verifies before proceeding
 # - Services: stops Klipper once before flashing, restarts at the end
 #
@@ -276,10 +279,64 @@ requires awk; requires sed; requires grep; requires make
 # Katapult detection (for CAN bus flashing)
 KATAPULT_DIR="${HOME}/katapult"
 KATAPULT_FLASH="${KATAPULT_DIR}/scripts/flash_can.py"
+KATAPULT_FLASHTOOL="${KATAPULT_DIR}/scripts/flashtool.py"
 KATAPULT_FOUND=0
 if [[ -f "$KATAPULT_FLASH" ]]; then
   KATAPULT_FOUND=1
 fi
+
+# Flash method for a board config: MCU_config/<board>/flash_method, default "make".
+flash_method_for_cfg() {
+  local marker
+  marker="$(dirname -- "$1")/flash_method"
+  if [[ -f "$marker" ]]; then
+    tr -d '[:space:]' < "$marker"
+  else
+    echo "make"
+  fi
+}
+
+# Wait up to $2 seconds for path $1 to exist.
+wait_for_path() {
+  local path="$1" timeout="$2" i
+  for (( i = 0; i < timeout * 2; i++ )); do
+    [[ -e "$path" ]] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# Flash a USB board that has Katapult: ask the running Klipper firmware to jump to
+# Katapult, flash out/klipper.bin with flashtool.py, then wait for Klipper to come back.
+# Klipper's own `make flash` guesses DFU vs Katapult after the reset and sometimes
+# guesses DFU, which fails and leaves the board waiting in Katapult.
+flash_katapult_usb() {
+  local name="$1" dev="$2" bin="$KLIPPER_DIR/out/klipper.bin"
+  local kdev="${dev/usb-Klipper_/usb-katapult_}"
+  if [[ "$kdev" == "$dev" ]]; then
+    warn "$name: can't derive the Katapult device name from $dev"
+    return 1
+  fi
+  if [[ -e "$dev" ]]; then
+    log "Requesting Katapult on $dev"
+    python3 "$KATAPULT_FLASHTOOL" -d "$dev" -r || return 1
+  elif [[ -e "$kdev" ]]; then
+    log "$name is already waiting in Katapult"
+  else
+    warn "$name: neither $dev nor $kdev is present"
+    return 1
+  fi
+  if ! wait_for_path "$kdev" 15; then
+    warn "$name did not enumerate as Katapult ($kdev)"
+    return 1
+  fi
+  python3 "$KATAPULT_FLASHTOOL" -d "$kdev" -f "$bin" || return 1
+  if ! wait_for_path "$dev" 15; then
+    warn "$name did not come back as Klipper ($dev) after flashing"
+    return 1
+  fi
+  log "$name flashed and back on $dev"
+}
 
 # Helper: parse a single serial cfg file for name + id (POSIX-safe; no awk regex captures)
 # Outputs: name|type|id|file (or nothing if not found)
@@ -365,9 +422,16 @@ for f in "${RESOLVED_CFGS[@]}"; do
 done
 # 2) From direct parsing of include lines in printer.cfg
 while IFS= read -r p; do INCLUDED_SERIAL_FILES+=("$p"); done < <(extract_serial_includes_from_file "$PRINTER_CFG")
-# 3) From direct parsing of include lines in all top-level *.cfg files under CONFIG_DIR (user provided pattern)
+# 3) From direct parsing of include lines in top-level *.cfg files under CONFIG_DIR, but only
+#    the ones printer.cfg actually includes: Klipper's SAVE_CONFIG backups
+#    (printer-YYYYMMDD_HHMMSS.cfg) live there too and carry stale includes.
 shopt -s nullglob
 for top in "$CONFIG_DIR"/*.cfg; do
+  top_included=0
+  for f in "${RESOLVED_CFGS[@]}"; do
+    [[ "${f//\/\.\//\/}" == "$top" ]] && { top_included=1; break; }
+  done
+  (( top_included )) || continue
   while IFS= read -r p; do INCLUDED_SERIAL_FILES+=("$p"); done < <(extract_serial_includes_from_file "$top")
 done
 shopt -u nullglob
@@ -646,7 +710,11 @@ print_plan() {
         if [[ -n "$SOURCE_VERSION" ]]; then
           echo "      target_version: $SOURCE_VERSION"
         fi
-        echo "      flash: Klipper make flash"
+        if [[ "$(flash_method_for_cfg "$cfg")" == "katapult" ]]; then
+          echo "      flash: Katapult flashtool (${KATAPULT_FLASHTOOL})"
+        else
+          echo "      flash: Klipper make flash"
+        fi
       elif [[ "$type" == "canbus" ]]; then
         echo "      canbus_uuid: $id"
         if [[ $KATAPULT_FOUND -eq 1 ]]; then
@@ -701,6 +769,16 @@ if [[ $HAS_CAN_FLASH -eq 1 ]]; then
   fi
   requires python3
 fi
+
+for row in "${PLAN_ROWS[@]}"; do
+  IFS='|' read -r name action cfg type _ _ <<< "$row"
+  if [[ "$action" == "flash" && "$type" == "serial" ]] \
+     && [[ "$(flash_method_for_cfg "$cfg")" == "katapult" ]] \
+     && [[ ! -f "$KATAPULT_FLASHTOOL" ]]; then
+    err "$name needs Katapult's flashtool.py, not found at $KATAPULT_FLASHTOOL. Aborting."
+    exit 11
+  fi
+done
 
 # Require membership in 'sudo' group
 if ! id -nG "$USER" | tr ' ' '\n' | grep -qx "sudo"; then
@@ -771,7 +849,13 @@ for row in "${PLAN_ROWS[@]}"; do
   else
     log "Flashing $name ..."
   fi
-  if [[ "$type" == "serial" ]]; then
+  if [[ "$type" == "serial" && "$(flash_method_for_cfg "$cfg")" == "katapult" ]]; then
+    if ! flash_katapult_usb "$name" "$flash_target"; then
+      warn "Flashing $name failed. If it is left in Katapult, re-run this script for it."
+      popd >/dev/null
+      exit 3
+    fi
+  elif [[ "$type" == "serial" ]]; then
     # Soft-handle known dfu-util leave timing error after successful download
     set +e
     flash_log=$(mktemp)
