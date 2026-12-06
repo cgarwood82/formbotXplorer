@@ -1,10 +1,27 @@
 diff --git a/extras/AFC_extruder.py b/extras/AFC_extruder.py
-index f1d2c86..7b9f43c 100644
+index f1d2c86..e230658 100644
 --- a/extras/AFC_extruder.py
 +++ b/extras/AFC_extruder.py
-@@ -875,51 +875,116 @@ class AFCExtruder:
+@@ -863,7 +863,7 @@ class AFCExtruder:
+         self.reactor.update_timer(self.temp_check_timer,
+                                 self.reactor.monotonic() +1 )
+ 
+-    def move_extruder(self, distance: float, sync: bool=False) -> None:
++    def move_extruder(self, distance: float, gcmd: AFCGcmd, sync: bool=False) -> bool:
+         """
+         Moves toolhead extruder by specified distance
+ 
+@@ -871,55 +871,161 @@ class AFCExtruder:
+         the time it takes to move specified distance(dwell_time)
+ 
+         :param distance: Distance to move extruder, distance of zero will immediately return
++        :param gcmd: Command context used when the active extruder is moved through gcode
++        :param sync: Unused
++        :return bool: False if the move was refused, True otherwise
+         """
          if distance == 0:
-             return
+-            return
++            return True
  
 -        # TODO: put a guard here as well to check if loading is active
          # TODO: make sync work correctly
@@ -17,11 +34,13 @@ index f1d2c86..7b9f43c 100644
 +        # stepper's commanded position, which klipper reports as "Internal error in
 +        # stepcompress". Only a parked toolhead's extruder is safe to borrow.
 +        if toolhead.get_extruder() is self.toolhead_extruder:
-+            self.logger.error(
-+                f"{self.th_extruder_name} is the active extruder, refusing to move it "
-+                "asynchronously.\nSelect a different tool, or extrude with the printer idle."
-+            )
-+            return
++            if self.function.is_printing(check_movement=True):
++                error_str = (f"{self.th_extruder_name} is the active extruder and the printer is"
++                             " busy, refusing to move it.\nWait for the printer to go idle and"
++                             " reinsert the filament.")
++                self.logger.error(error_str)
++                return False
++            return self._move_active_extruder(distance, gcmd)
 +
 +        # Being idle is not the same as being unfed. `SYNC_EXTRUDER_MOTION EXTRUDER=extruder2
 +        # MOTION_QUEUE=extruder` binds our stepper to *another* extruder's trapq (klipper
@@ -41,7 +60,7 @@ index f1d2c86..7b9f43c 100644
 +                "asynchronously.\nUnsync it first (SYNC_EXTRUDER_MOTION "
 +                f"EXTRUDER={self.th_extruder_name} MOTION_QUEUE=) or leave copy/mirror mode."
 +            )
-+            return
++            return False
 +
 +        self.load_active = True
          stepper = self.toolhead_extruder.extruder_stepper.stepper
@@ -94,18 +113,53 @@ index f1d2c86..7b9f43c 100644
  
          self.reactor.update_timer(self.extruder_move_timer,
                                    self.reactor.monotonic() + ceil(dwell_time))
++        return True
  
 -    def extruder_move_cb(self, eventtime: float) -> float:
-+    def restore_toolhead_stepper(self) -> None:
++    def _move_active_extruder(self, distance: float, gcmd: AFCGcmd) -> bool:
          """
 -        Extruder move callback that is called after scheduling moves in `move_extruder` function,
 -        this function put back extruder steppers motion queue and disables extruder stepper
--
++        Moves the active extruder with a relative `G1 E` through the gcode queue.
+ 
 -        :param eventtime: Event time when callback function is called, currently not used
 -        :return float: Always returns reactor NEVER to stop function from being called again
++        Its stepper belongs to the toolhead's trapq, so it cannot be borrowed like a parked
++        extruder's. Finishing still goes through `extruder_move_cb`.
++
++        :param distance: Distance to move the filament in mm, negative retracts
++        :param gcmd: Command context the move script runs through
++        :return bool: True if the move completed
++        """
++        self.load_active = True
++        state_name = "_AFC_ACTIVE_EXTRUDER_MOVE"
++        script = (f"SAVE_GCODE_STATE NAME={state_name}\nM83\n"
++                  f"G1 E{distance:.3f} F{self.tool_load_speed * 60:.0f}\nM400\n"
++                  f"RESTORE_GCODE_STATE NAME={state_name}")
++        try:
++            self.afc.run_script(script, gcmd)
++        except self.printer.command_error as e:
++            error_str = f"{self.th_extruder_name} move failed: {e}"
++            self.logger.error(error_str)
++            return False
++        self.reactor.update_timer(self.extruder_move_timer, self.reactor.NOW)
++        return True
++
++    def _abort_standalone_move(self) -> None:
++        """
++        Clears a standalone load or unload whose move was refused or failed.
+         """
++        self.load_active = False
++        self.afc.restore_toolhead_temp(temp_state=self._captured_toolhead_temp,
++                                       async_restore=True)
++        self._captured_toolhead_temp = None
++        self.tc_lane.status = AFCLaneState.NONE
++
++    def restore_toolhead_stepper(self) -> None:
++        """
 +        Hands the toolhead extruder's stepper back to the toolhead, undoing the rebinding done
 +        by `move_extruder`. Safe to call when no move is outstanding.
-         """
++        """
 +        if self.prev_trapq is None and self.prev_sk is None:
 +            return
 +
@@ -141,3 +195,161 @@ index f1d2c86..7b9f43c 100644
  
          self.function.do_enable(False, self.th_extruder_name)
          self.load_active = False
+@@ -958,7 +1064,11 @@ class AFCExtruder:
+             if self.tool_start_state:
+                 info_str = "loading to" if self.current_move_distance > 0 else "unloading from"
+                 self.logger.info(f"{self.th_extruder_name} temp within range, {info_str} nozzle")
+-                self.move_extruder(self.current_move_distance)
++                # A reactor timer holds no gcode mutex, and the move script must not
++                # interleave with a running command, so always acquire it.
++                if not self.move_extruder(self.current_move_distance, gcmd="force_acquire"):
++                    self._abort_standalone_move()
++                    return self.reactor.NEVER
+                 loaded = bool(self.current_move_distance > 0)
+ 
+                 self._set_standalone_lane_states(loaded, gcmd="callback")
+diff --git a/tests/test_AFC_extruder.py b/tests/test_AFC_extruder.py
+index 926fc26..cbfb19f 100644
+--- a/tests/test_AFC_extruder.py
++++ b/tests/test_AFC_extruder.py
+@@ -469,7 +469,7 @@ class TestVirtualToolStart:
+         ret = ext.temp_check_cb(0.0)
+ 
+         assert ret == ext.reactor.NEVER
+-        ext.move_extruder.assert_called_once_with(72.0)
++        ext.move_extruder.assert_called_once_with(72.0, gcmd="force_acquire")
+         assert ext.tool_start_state is True
+         assert ext.fila_tool_start.runout_helper.filament_present is True
+         assert ext.tc_lane._load_state is True
+@@ -1822,16 +1822,17 @@ class TestExtruderMoveCB:
+         ext = self._make_afc_extruder_for_move_cb()
+         ext.motion_queuing = None
+         ext.current_move_distance = 0
+-        ext.prev_trapq = MagicMock()
+-        ext.prev_sk = MagicMock()
++        prev_trapq = ext.prev_trapq = MagicMock()
++        prev_sk = ext.prev_sk = MagicMock()
+         toolhead = ext.printer.lookup_object("toolhead")
+         stepper = ext.toolhead_extruder.extruder_stepper.stepper
+ 
+         assert ext.reactor.NEVER == ext.extruder_move_cb(100)
+-        ext.toolhead_extruder.extruder_stepper.stepper.set_trapq.assert_called_once_with(ext.prev_trapq)
+         toolhead.flush_step_generation.assert_called_once()
+-        stepper.set_trapq.assert_called_once_with(ext.prev_trapq)
+-        stepper.set_stepper_kinematics.assert_called_once_with(ext.prev_sk)
++        stepper.set_trapq.assert_called_once_with(prev_trapq)
++        stepper.set_stepper_kinematics.assert_called_once_with(prev_sk)
++        # The stepper is handed back and its borrowed state cleared.
++        assert ext.prev_trapq is None and ext.prev_sk is None
+         ext.function.do_enable.assert_called_once_with(False, ext.th_extruder_name)
+         ext.afc.restore_toolhead_temp.assert_called_once_with(temp_state=ext._captured_toolhead_temp,
+                                                               async_restore=True)
+@@ -1844,9 +1845,18 @@ class TestExtruderMoveCB:
+     
+     def test_motion_queue_not_none(self):
+         ext = self._make_afc_extruder_for_move_cb()
++        ext.prev_trapq = MagicMock()
++        ext.prev_sk = MagicMock()
+ 
+         assert ext.reactor.NEVER == ext.extruder_move_cb(100)
+         ext.motion_queuing.wipe_trapq.assert_called_once_with(ext.trapq)
++
++    def test_nothing_borrowed_leaves_stepper_alone(self):
++        ext = self._make_afc_extruder_for_move_cb()
++
++        assert ext.reactor.NEVER == ext.extruder_move_cb(100)
++        ext.motion_queuing.wipe_trapq.assert_not_called()
++        ext.toolhead_extruder.extruder_stepper.stepper.set_trapq.assert_not_called()
+     
+     def test_load_active(self):
+         ext = self._make_afc_extruder_for_move_cb()
+@@ -2260,4 +2270,87 @@ class TestRestoreVirtualToolStart:
+         ext = self._make(tool_start_state=False)
+         ext.restore_virtual_tool_start(1, gcmd=MagicMock())
+         assert ext.tc_lane._load_state is True
+-        ext._apply_virtual_tool_start_state.assert_called_once_with(True)
+\ No newline at end of file
++        ext._apply_virtual_tool_start_state.assert_called_once_with(True)
++
++
++class TestMoveActiveExtruder:
++    def _make_ext(self, printing=False):
++        ext = _make_afc_extruder_as_standalone(extruder_values={"toolchanger_unit": "Tools"})
++        ext.function = MagicMock()
++        ext.function.is_printing.return_value = printing
++        ext.toolhead_extruder = MagicMock()
++        toolhead = MagicMock()
++        toolhead.get_extruder.return_value = ext.toolhead_extruder
++        ext.printer.lookup_object = MagicMock(return_value=toolhead)
++        ext.afc.run_script = MagicMock()
++        ext.reactor = MagicMock(NOW=0.0, NEVER=9_999_999_999.0)
++        return ext
++
++    def test_idle_active_extruder_moves_through_gcode(self):
++        ext = self._make_ext()
++
++        assert ext.move_extruder(72.0, gcmd="force_acquire") is True
++
++        script, gcmd = ext.afc.run_script.call_args.args
++        assert "M83" in script
++        assert "G1 E72.000 F1500" in script
++        assert gcmd == "force_acquire"
++        ext.reactor.update_timer.assert_called_once_with(ext.extruder_move_timer,
++                                                         ext.reactor.NOW)
++        assert ext.load_active is True
++        ext.toolhead_extruder.extruder_stepper.stepper.set_trapq.assert_not_called()
++
++    def test_idle_active_extruder_unload_retracts(self):
++        ext = self._make_ext()
++
++        ext.move_extruder(-100.0, gcmd="force_acquire")
++
++        assert "G1 E-100.000" in ext.afc.run_script.call_args.args[0]
++
++    def test_busy_active_extruder_is_refused(self):
++        ext = self._make_ext(printing=True)
++
++        assert ext.move_extruder(72.0, gcmd="force_acquire") is False
++
++        ext.function.is_printing.assert_called_once_with(check_movement=True)
++        ext.afc.run_script.assert_not_called()
++
++    def test_failed_gcode_move_returns_false(self):
++        ext = self._make_ext()
++        ext.afc.run_script.side_effect = ext.printer.command_error("Extrude below minimum temp")
++
++        assert ext.move_extruder(72.0, gcmd="force_acquire") is False
++
++        ext.reactor.update_timer.assert_not_called()
++
++    def test_zero_distance_is_a_no_op(self):
++        ext = self._make_ext()
++
++        assert ext.move_extruder(0, gcmd="force_acquire") is True
++
++        ext.afc.run_script.assert_not_called()
++
++
++class TestTempCheckRefusedMove:
++    def test_refused_move_clears_load_and_does_not_mark_loaded(self):
++        ext = _make_afc_extruder_as_standalone(extruder_values={"toolchanger_unit": "Tools"})
++        ext.tc_lane = _make_afc_lane(fullname="AFC_stepper extruder")
++        ext.tool_start_state = True
++        heater = MagicMock()
++        heater.get_temp.return_value = (200.0, 200.0)
++        ext.get_heater = MagicMock(return_value=heater)
++        ext.move_extruder = MagicMock(return_value=False)
++        ext._set_standalone_lane_states = MagicMock()
++        ext.afc.restore_toolhead_temp = MagicMock()
++        ext.load_active = True
++        ext._captured_toolhead_temp = {"extruder": 0.0}
++        ext.current_move_distance = 72.0
++
++        assert ext.temp_check_cb(0.0) == ext.reactor.NEVER
++
++        assert ext.load_active is False
++        ext._set_standalone_lane_states.assert_not_called()
++        ext.afc.restore_toolhead_temp.assert_called_once_with(temp_state={"extruder": 0.0},
++                                                              async_restore=True)
++        assert ext._captured_toolhead_temp is None
++        assert ext.tc_lane.status == AFCLaneState.NONE
